@@ -1,0 +1,37 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model Queue {
+  id           Int      @id @default(autoincrement())
+  title        String
+  artist       String?
+  spotifyUri   String?  @map("spotify_uri")
+  spotifyTitle String?  @map("spotify_title")
+  requestedBy  String   @map("requested_by")
+  createdAt    DateTime @default(now()) @map("created_at")
+  status       String   @default("pending")
+
+  @@map("queue")
+}
+
+model User {
+  username    String   @id @unique
+  lastRequest DateTime @map("last_request")
+
+  @@map("users")
+}
+
+model Log {
+  id        Int      @id @default(autoincrement())
+  message   String
+  type      String   @default("info")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("logs")
+}

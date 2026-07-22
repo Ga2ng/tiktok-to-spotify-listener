@@ -1,0 +1,10 @@
+export const DEFAULT_PORT = 9696;
+export const WS_PATH = '/ws';
+export const DEFAULT_COOLDOWN_MS = 5 * 60 * 1000;
+export const DEFAULT_MAX_QUEUE_SIZE = 50;
+export const DEFAULT_MAX_COMMENT_LENGTH = 150;
+export const COMMAND_PREFIX = '-q';
+export const SPOTIFY_API_BASE = 'https://api.spotify.com/v1';
+export const SONG_POLL_INTERVAL_MS = 3000;
+export const TIKTOK_RECONNECT_INTERVAL_MS = 10000;
+export const PING_INTERVAL_MS = 30000;

@@ -1,0 +1,12 @@
+{
+  "name": "tiktok-live-spotify-controller",
+  "private": true,
+  "workspaces": ["packages/*", "server", "apps/*"],
+  "scripts": {
+    "dev": "npm run dev --workspace=server",
+    "dev:dashboard": "npm run dev --workspace=apps/dashboard",
+    "build:extension": "npm run build --workspace=apps/extension",
+    "typecheck:server": "cd server && tsc --noEmit",
+    "build": "npm run build:extension && npm run typecheck:server"
+  }
+}
