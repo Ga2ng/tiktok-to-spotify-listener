@@ -4,12 +4,16 @@ import websocketPlugin from '@fastify/websocket';
 import { config } from './config.js';
 import { registerRoutes } from './routes.js';
 import { initWs, handleConnection } from './websocket.js';
+import { initDatabase } from './database.js';
+import { startSpotifyWorker } from './spotify-worker.js';
 import { startListener } from './listener.js';
 import * as queue from './queue.js';
 import { WS_PATH } from '../../packages/shared/src/constants.js';
 
 async function main() {
   const app = Fastify({ logger: false });
+
+  await initDatabase();
 
   await app.register(cors, { origin: true });
   await app.register(websocketPlugin);
@@ -33,9 +37,12 @@ async function main() {
 
   await queue.resumeOnStartup();
 
+  // Launch the Playwright-driven Brave worker (replaces the extension worker tab).
+  startSpotifyWorker().catch((e) => console.error('Spotify worker:', e));
+
   await startListener();
 
-  console.log('⏳ Extension: Waiting...');
+  console.log('🌐 Spotify worker: Chromium launching via Playwright...');
   console.log('✅ Dashboard: http://localhost:5173');
 }
 

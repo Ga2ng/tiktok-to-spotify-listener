@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 
-const API = 'http://localhost:9696';
-const WS_URL = 'ws://localhost:9696/ws';
+// Use the page's own hostname so the dashboard works from any device on the
+// LAN (phone opens http://<pc-ip>:5173 and talks to the server on the same ip).
+const API = `http://${location.hostname}:9696`;
+const WS_URL = `ws://${location.hostname}:9696/ws`;
 
 interface QueueItem {
   id: number;

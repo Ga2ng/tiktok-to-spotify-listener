@@ -3,7 +3,7 @@ import { WS_EVENTS } from '../../packages/shared/src/events.js';
 import type { WsMessage } from '../../packages/shared/src/events.js';
 import { saveLog, setLogBroadcaster } from './logger.js';
 import * as queue from './queue.js';
-import { prisma } from './database.js';
+import { workerHooks, enqueueAdd } from './spotify-worker.js';
 import type { QueueItem } from '../../packages/shared/src/types.js';
 
 type ClientRole = 'extension' | 'dashboard' | 'unknown';
@@ -17,7 +17,7 @@ const clients = new Set<Client>();
 
 export const status = {
   tiktok: 'waiting' as string,
-  extension: 'disconnected' as string,
+  extension: 'disconnected' as string, // now reflects the Playwright worker browser
 };
 
 function send(socket: WebSocket, msg: WsMessage) {
@@ -51,10 +51,9 @@ export async function broadcastQueue() {
 }
 
 export function sendPlay(item: QueueItem) {
-  broadcast(
-    { type: WS_EVENTS.PLAY, payload: { spotifyUri: item.spotifyUri, title: item.title, artist: item.artist } },
-    'extension',
-  );
+  // Playwright worker owns Spotify now — drive it directly instead of relaying
+  // a PLAY message to the extension.
+  enqueueAdd(item.title, item.artist);
 }
 
 async function sendStateSync(socket: WebSocket) {
@@ -70,8 +69,20 @@ export function initWs() {
   queue.hooks.onQueueChanged = () => broadcastQueue();
   queue.hooks.playTrack = (item) => sendPlay(item);
 
-  // Heartbeat ping to extensions.
-  setInterval(() => broadcast({ type: WS_EVENTS.PING }, 'extension'), 30000);
+  // Wire Playwright worker → dashboard broadcasts.
+  workerHooks.onStatus = (s) => {
+    status.extension = s;
+    broadcastStatus();
+  };
+  workerHooks.onNowPlaying = (title) => {
+    broadcast({ type: WS_EVENTS.NOW_PLAYING_UPDATED, payload: { title, artist: '' } }, 'dashboard');
+  };
+  workerHooks.onSpotifyQueue = (tracks) => {
+    broadcast({ type: 'SPOTIFY_QUEUE_UPDATED', payload: { tracks } }, 'dashboard');
+  };
+
+  // Heartbeat ping to any remaining ws clients (dashboard).
+  setInterval(() => broadcast({ type: WS_EVENTS.PING }), 30000);
 }
 
 export function handleConnection(socket: WebSocket) {
