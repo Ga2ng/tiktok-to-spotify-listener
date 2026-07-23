@@ -3,6 +3,7 @@
   // src/content.ts
   var POLL_INTERVAL_MS = 2e3;
   var SEARCH_INPUT_SEL = 'input[data-testid="search-input"]';
+  var IS_WORKER = location.href.includes("hermes_worker");
   var processedTitles = /* @__PURE__ */ new Set();
   var lastReportedNowPlaying = "";
   function log(message, type = "info") {
@@ -12,7 +13,10 @@
   function send(msg) {
     try {
       if (!chrome.runtime?.id) return;
-      chrome.runtime.sendMessage(msg, () => void chrome.runtime.lastError);
+      const p = chrome.runtime.sendMessage(msg);
+      if (p && typeof p.catch === "function") {
+        p.catch(() => void chrome.runtime.lastError);
+      }
     } catch {
     }
   }
@@ -65,7 +69,7 @@
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
     if (setter) setter.call(input, query);
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await sleep(400);
+    await sleep(150);
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
     return true;
   }
@@ -90,10 +94,14 @@
     }
     processedTitles.add(key);
     row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-    await sleep(300);
-    fireContextMenu(row);
-    await sleep(800);
-    const mi = findInteractiveByText("Add to queue");
+    let mi;
+    for (let attempt = 0; attempt < 3 && !mi; attempt++) {
+      fireContextMenu(row);
+      for (let i = 0; i < 16 && !mi; i++) {
+        mi = findInteractiveByText("Add to queue");
+        if (!mi) await sleep(50);
+      }
+    }
     if (mi) {
       clickItem(mi);
       log(`add-to-queue clicked: ${label}`);
@@ -112,9 +120,24 @@
       send({ type: "SONG_FINISHED", payload: { spotifyUri: "" } });
       return;
     }
-    const row = await waitFor('div[role="row"]:has(a[href^="/track/"])', 12e3) || await waitFor('div[role="row"]', 12e3);
+    const want = title.trim().toLowerCase();
+    let row = null;
+    for (let i = 0; i < 60 && !row; i++) {
+      const rows = Array.from(document.querySelectorAll('div[role="row"]:has(a[href^="/track/"])'));
+      row = rows.find((r) => {
+        const a = r.querySelector('a[href^="/track/"]');
+        return (a?.textContent || "").trim().toLowerCase() === want;
+      }) || null;
+      if (!row) {
+        row = rows.find((r) => {
+          const a = r.querySelector('a[href^="/track/"]');
+          return (a?.textContent || "").trim().toLowerCase().includes(want);
+        }) || null;
+      }
+      if (!row) await sleep(100);
+    }
     if (!row) {
-      log(`no results for "${query}"`, "error");
+      log(`no matching result for "${title}"`, "error");
       send({ type: "SONG_FINISHED", payload: { spotifyUri: "" } });
       return;
     }
@@ -134,8 +157,28 @@
       send({ type: "ERROR", payload: { message: `poll failed: ${e?.message ?? e}` } });
     }
   }
+  var playJobs = [];
+  var draining = false;
+  async function drainPlayJobs() {
+    if (draining) return;
+    draining = true;
+    while (playJobs.length) {
+      const job = playJobs.shift();
+      try {
+        await startPlay(job.query, job.title);
+      } catch (e) {
+        send({ type: "ERROR", payload: { message: `startPlay failed: ${e?.message ?? e}` } });
+      }
+    }
+    draining = false;
+  }
+  function enqueuePlay(title, artist) {
+    playJobs.push({ query: artist ? `${title} ${artist}` : title, title });
+    drainPlayJobs();
+  }
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || typeof msg.type !== "string") return;
+    if (!IS_WORKER) return;
     log(`recv [${msg.type}] ${msg.payload?.title || ""}`);
     try {
       if (msg.type === "PLAY") {
@@ -144,10 +187,10 @@
           send({ type: "ERROR", payload: { message: "PLAY missing title" } });
           return;
         }
-        startPlay(p.artist ? `${p.title} ${p.artist}` : p.title, p.title);
+        enqueuePlay(p.title, p.artist);
       } else if (msg.type === "STATE_SYNC") {
         const c = msg.payload?.currentTrack;
-        if (c) startPlay(c.artist ? `${c.title} ${c.artist}` : c.title, c.title);
+        if (c) enqueuePlay(c.title, c.artist);
       } else {
         log(`ignored unknown command: ${msg.type}`, "warning");
       }
@@ -155,6 +198,32 @@
       send({ type: "ERROR", payload: { message: `handle ${msg.type} failed: ${e?.message ?? e}` } });
     }
   });
-  setInterval(poll, POLL_INTERVAL_MS);
-  log("content script ready");
+  function preventThrottle() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      osc.connect(gain).connect(ctx.destination);
+      osc.start();
+      setInterval(() => {
+        if (ctx.state === "suspended") ctx.resume().catch(() => {
+        });
+      }, 5e3);
+    } catch {
+    }
+  }
+  if (IS_WORKER) {
+    preventThrottle();
+    setInterval(poll, POLL_INTERVAL_MS);
+    log("worker content script ready");
+    (async () => {
+      const input = await waitFor(SEARCH_INPUT_SEL, 3e4);
+      send({ type: "WORKER_READY" });
+      log(input ? "worker ready (search box found)" : "worker ready (timeout, will retry search)");
+      setInterval(() => chrome.runtime.sendMessage({ type: "WORKER_READY" }, () => void chrome.runtime.lastError), 1e4);
+    })();
+  } else {
+    console.log("[content] lyrics tab \u2014 idle, no DOM automation");
+  }
 })();

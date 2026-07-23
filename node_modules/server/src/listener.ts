@@ -16,11 +16,16 @@ async function connect() {
 
   conn = new TikTokLiveConnection(config.tiktokUsername, {});
 
+  // Serialize comment processing: TikTok fires CHAT events concurrently, and if
+  // we process them in parallel the duplicate/cooldown checks all run before the
+  // first insert commits — producing multiple identical queue entries. A simple
+  // promise chain guarantees one comment is fully handled before the next.
+  let commentChain: Promise<void> = Promise.resolve();
   conn.on(WebcastEvent.CHAT, (data: any) => {
     const username = data.user?.uniqueId || data.user?.nickname || 'unknown';
     const comment = data.content || data.comment || '';
     saveLog(`💬 @${username}: ${comment}`).catch(() => {});
-    processComment(username, comment).catch(() => {});
+    commentChain = commentChain.then(() => processComment(username, comment).catch(() => {}));
   });
 
   conn.on(ControlEvent.DISCONNECTED, () => {

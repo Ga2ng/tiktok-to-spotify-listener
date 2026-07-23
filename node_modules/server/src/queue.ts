@@ -55,7 +55,7 @@ export async function isDuplicate(title: string, artist: string | null): Promise
     where: {
       title: { equals: title },
       artist: artist,
-      status: { in: ['pending', 'playing'] },
+      status: { in: ['pending', 'playing', 'queued'] },
     },
   });
   return !!row;

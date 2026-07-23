@@ -7,6 +7,11 @@
 const POLL_INTERVAL_MS = 2000;
 const SEARCH_INPUT_SEL = 'input[data-testid="search-input"]';
 
+// This tab is the hidden "worker" if its URL carries the marker (hash or query).
+// The worker does all DOM automation (search + add-to-queue). The visible lyrics
+// tab only polls now-playing so it's never disturbed.
+const IS_WORKER = location.href.includes('hermes_worker');
+
 // Titles we already added to Spotify's queue — avoid double-adding.
 const processedTitles = new Set<string>();
 
@@ -19,9 +24,15 @@ function log(message: string, type: 'info' | 'error' | 'warning' = 'info') {
 function send(msg: unknown) {
   try {
     if (!chrome.runtime?.id) return;
-    chrome.runtime.sendMessage(msg, () => void chrome.runtime.lastError);
+    // Use the promise form and swallow rejections. When the MV3 service worker
+    // is asleep the call can reject with "No SW" — harmless, it wakes on the
+    // next alarm; we must catch it or it surfaces as an uncaught promise error.
+    const p = chrome.runtime.sendMessage(msg) as unknown as Promise<unknown> | undefined;
+    if (p && typeof (p as any).catch === 'function') {
+      (p as Promise<unknown>).catch(() => void chrome.runtime.lastError);
+    }
   } catch {
-    /* extension reloaded — refresh the tab */
+    /* extension reloaded / SW gone — ignore */
   }
 }
 
@@ -76,7 +87,7 @@ async function typeSearch(query: string): Promise<boolean> {
   const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
   if (setter) setter.call(input, query);
   input.dispatchEvent(new Event('input', { bubbles: true }));
-  await sleep(400);
+  await sleep(150);
   input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
   return true;
 }
@@ -112,12 +123,17 @@ async function clickAddToQueue(row: HTMLElement, label: string): Promise<boolean
   }
   processedTitles.add(key);
   row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-  await sleep(300);
 
   // Single path: right-click the row → Spotify context menu → "Add to queue".
-  fireContextMenu(row);
-  await sleep(800);
-  const mi = findInteractiveByText('Add to queue');
+  // Retry opening the menu if it didn't render (empty menu) the first time.
+  let mi: HTMLElement | undefined;
+  for (let attempt = 0; attempt < 3 && !mi; attempt++) {
+    fireContextMenu(row);
+    for (let i = 0; i < 16 && !mi; i++) {
+      mi = findInteractiveByText('Add to queue');
+      if (!mi) await sleep(50);
+    }
+  }
   if (mi) {
     clickItem(mi);
     log(`add-to-queue clicked: ${label}`);
@@ -136,10 +152,28 @@ async function startPlay(query: string, title: string) {
   log(`searching (SPA): ${query}`);
   const ok = await typeSearch(query);
   if (!ok) { send({ type: 'SONG_FINISHED', payload: { spotifyUri: '' } }); return; }
-  const row = await waitFor('div[role="row"]:has(a[href^="/track/"])', 12000)
-    || (await waitFor('div[role="row"]', 12000));
+  // Wait for a track row whose title matches — NOT just any row. Previous search
+  // results linger in the DOM, so grabbing the first row would re-add the last
+  // song (double) and skip this one. Poll until the matching row appears.
+  const want = title.trim().toLowerCase();
+  let row: HTMLElement | null = null;
+  for (let i = 0; i < 60 && !row; i++) {
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('div[role="row"]:has(a[href^="/track/"])'));
+    row = rows.find((r) => {
+      const a = r.querySelector('a[href^="/track/"]');
+      return (a?.textContent || '').trim().toLowerCase() === want;
+    }) || null;
+    // Fallback: a row whose title merely contains the query title.
+    if (!row) {
+      row = rows.find((r) => {
+        const a = r.querySelector('a[href^="/track/"]');
+        return (a?.textContent || '').trim().toLowerCase().includes(want);
+      }) || null;
+    }
+    if (!row) await sleep(100);
+  }
   if (!row) {
-    log(`no results for "${query}"`, 'error');
+    log(`no matching result for "${title}"`, 'error');
     send({ type: 'SONG_FINISHED', payload: { spotifyUri: '' } });
     return;
   }
@@ -163,18 +197,45 @@ function poll() {
   }
 }
 
+// Serialize PLAY requests: process one at a time so concurrent -q commands don't
+// clobber each other's search box (that caused slowdowns + failures when the
+// queue grew). Each request runs to completion before the next starts.
+const playJobs: Array<{ query: string; title: string }> = [];
+let draining = false;
+
+async function drainPlayJobs() {
+  if (draining) return;
+  draining = true;
+  while (playJobs.length) {
+    const job = playJobs.shift()!;
+    try {
+      await startPlay(job.query, job.title);
+    } catch (e: any) {
+      send({ type: 'ERROR', payload: { message: `startPlay failed: ${e?.message ?? e}` } });
+    }
+  }
+  draining = false;
+}
+
+function enqueuePlay(title: string, artist: string | null) {
+  playJobs.push({ query: artist ? `${title} ${artist}` : title, title });
+  drainPlayJobs();
+}
+
 chrome.runtime.onMessage.addListener((msg: { type: string; payload?: any }) => {
   if (!msg || typeof msg.type !== 'string') return;
+  // Only the hidden worker tab performs DOM automation.
+  if (!IS_WORKER) return;
   // Log every valid command we receive — makes the console traceable.
   log(`recv [${msg.type}] ${msg.payload?.title || ''}`);
   try {
     if (msg.type === 'PLAY') {
       const p = msg.payload as { title: string; artist: string | null };
       if (!p?.title) { send({ type: 'ERROR', payload: { message: 'PLAY missing title' } }); return; }
-      startPlay(p.artist ? `${p.title} ${p.artist}` : p.title, p.title);
+      enqueuePlay(p.title, p.artist);
     } else if (msg.type === 'STATE_SYNC') {
       const c = msg.payload?.currentTrack;
-      if (c) startPlay(c.artist ? `${c.title} ${c.artist}` : c.title, c.title);
+      if (c) enqueuePlay(c.title, c.artist);
     } else {
       log(`ignored unknown command: ${msg.type}`, 'warning');
     }
@@ -183,5 +244,38 @@ chrome.runtime.onMessage.addListener((msg: { type: string; payload?: any }) => {
   }
 });
 
-setInterval(poll, POLL_INTERVAL_MS);
-log('content script ready');
+// Keep the hidden worker tab from being throttled by the browser: a silent
+// looping audio element keeps the tab "active" so timers run at full speed.
+function preventThrottle() {
+  try {
+    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    gain.gain.value = 0; // silent
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    // Resume on any interaction requirement.
+    setInterval(() => { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); }, 5000);
+  } catch { /* ignore */ }
+}
+
+// Only the worker tab polls/reports — the visible lyrics tab stays untouched.
+if (IS_WORKER) {
+  preventThrottle();
+  setInterval(poll, POLL_INTERVAL_MS);
+  log('worker content script ready');
+  // Announce readiness to the background once Spotify's search box exists, so
+  // buffered PLAY messages can be delivered reliably (no blind retries).
+  (async () => {
+    const input = await waitFor<HTMLElement>(SEARCH_INPUT_SEL, 30000);
+    // Notify even if the input wasn't found within timeout — the worker can
+    // still open it via typeSearch; readiness just unblocks the message queue.
+    send({ type: 'WORKER_READY' });
+    log(input ? 'worker ready (search box found)' : 'worker ready (timeout, will retry search)');
+    // Heartbeat: the MV3 service worker restarts and loses its in-memory state,
+    // so re-announce readiness periodically to drain any buffered messages.
+    setInterval(() => chrome.runtime.sendMessage({ type: 'WORKER_READY' }, () => void chrome.runtime.lastError), 10000);
+  })();
+} else {
+  console.log('[content] lyrics tab — idle, no DOM automation');
+}

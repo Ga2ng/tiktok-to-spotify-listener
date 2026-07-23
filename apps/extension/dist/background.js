@@ -9,24 +9,55 @@
   function log(...args) {
     console.log("[bg]", ...args);
   }
-  async function getSpotifyTabId() {
+  var WORKER_URL = "https://open.spotify.com/search#hermes_worker";
+  var workerTabId = null;
+  var workerReady = false;
+  var pendingMsgs = [];
+  async function ensureWorkerTab() {
+    if (workerTabId != null) {
+      try {
+        await chrome.tabs.get(workerTabId);
+        return;
+      } catch {
+        workerTabId = null;
+        workerReady = false;
+      }
+    }
     const tabs = await chrome.tabs.query({ url: "https://open.spotify.com/*" });
-    return tabs[0]?.id ?? null;
-  }
-  async function sendToContent(msg, attempt = 0) {
-    const tabId = await getSpotifyTabId();
-    if (tabId == null) {
-      sendToServer({ type: "ERROR", payload: { message: "Spotify Web not open" } });
+    const worker = tabs.find((t) => (t.url || "").includes("hermes_worker"));
+    if (worker?.id != null) {
+      workerTabId = worker.id;
       return;
     }
     try {
-      await chrome.tabs.sendMessage(tabId, msg);
+      const created = await chrome.tabs.create({ url: WORKER_URL, active: false });
+      workerTabId = created.id ?? null;
+      workerReady = false;
+      log("created hidden worker tab", workerTabId);
     } catch (e) {
-      if (attempt < 5) {
-        setTimeout(() => sendToContent(msg, attempt + 1), 1500);
-        return;
-      }
-      sendToServer({ type: "ERROR", payload: { message: "Content script not ready \u2014 refresh the Spotify tab" } });
+      log("failed to create worker tab", e);
+    }
+  }
+  async function sendToContent(msg) {
+    await ensureWorkerTab();
+    if (workerTabId == null) {
+      sendToServer({ type: "ERROR", payload: { message: "Could not open Spotify worker tab" } });
+      return;
+    }
+    try {
+      await chrome.tabs.sendMessage(workerTabId, msg);
+      workerReady = true;
+    } catch (e) {
+      workerReady = false;
+      pendingMsgs.push(msg);
+      log("worker unreachable, buffered", msg?.type);
+    }
+  }
+  function drainPending() {
+    if (!workerReady || workerTabId == null) return;
+    const msgs = pendingMsgs.splice(0);
+    for (const m of msgs) {
+      chrome.tabs.sendMessage(workerTabId, m).catch(() => pendingMsgs.push(m));
     }
   }
   function sendToServer(msg) {
@@ -63,10 +94,31 @@
       ws?.close();
     };
   }
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg && typeof msg.type === "string") {
-      sendToServer(msg);
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || typeof msg.type !== "string") return;
+    if (msg.type === "WORKER_READY") {
+      if (sender.tab?.id != null) workerTabId = sender.tab.id;
+      workerReady = true;
+      log("worker ready, draining", pendingMsgs.length, "msg(s)");
+      drainPending();
+      return;
     }
+    sendToServer(msg);
   });
+  chrome.alarms.create("keepalive", { periodInMinutes: 0.25 });
+  chrome.alarms.onAlarm.addListener((a) => {
+    if (a.name !== "keepalive") return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      connect();
+    } else {
+      sendToServer({ type: "PING" });
+    }
+    ensureWorkerTab();
+  });
+  chrome.runtime.onStartup?.addListener(() => {
+    ensureWorkerTab();
+    connect();
+  });
+  ensureWorkerTab();
   connect();
 })();
